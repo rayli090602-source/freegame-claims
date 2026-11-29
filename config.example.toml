@@ -1,0 +1,4 @@
+# Select which store adapters the CLI should use.
+[stores]
+epic = true
+steam = true
