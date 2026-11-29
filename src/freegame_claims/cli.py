@@ -8,6 +8,8 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from .config import ConfigError, enabled_stores
+from .handoff import handoff_lines, mark_claimed
+from .state import load_records, pending_offers
 from .stores import STORES
 from .stores.base import StoreOperationUnavailable, StoreStub
 from .workflow import scan_epic
@@ -46,7 +48,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar="PATH",
         help="Read the Epic promotions payload from a local JSON file instead of the network.",
     )
-    commands.add_parser("claim", help="Add eligible games to your library (offline stub).")
+    claim_parser = commands.add_parser(
+        "claim", help="List offers still to claim manually, with official links (Epic)."
+    )
+    claim_parser.add_argument(
+        "--from-file",
+        type=Path,
+        metavar="PATH",
+        help="Read the Epic promotions payload from a local JSON file instead of the network.",
+    )
+    mark_parser = commands.add_parser(
+        "mark", help="Record the outcome for an offer you claimed (or skipped) manually."
+    )
+    mark_parser.add_argument("offer_id", help="The offer ID shown by scan.")
+    mark_parser.add_argument(
+        "--outcome",
+        choices=("claimed", "skipped", "expired"),
+        default="claimed",
+        help="Outcome to record (default: claimed).",
+    )
+    mark_parser.add_argument(
+        "--from-file",
+        type=Path,
+        metavar="PATH",
+        help="Read the Epic promotions payload from a local JSON file instead of the network.",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -87,11 +113,49 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(exc, file=sys.stderr)
         return status
 
-    for store_id in selected:
-        adapter = StoreStub(STORES[store_id])
-        try:
-            adapter.claim()
-        except StoreOperationUnavailable as exc:
-            print(exc, file=sys.stderr)
+    if args.command in ("claim", "mark"):
+        getter = (
+            _file_getter(args.from_file)
+            if getattr(args, "from_file", None)
+            else _url_getter
+        )
+        status = 0
+        for store_id in selected:
+            if store_id != "epic":
+                if args.command == "claim":
+                    try:
+                        StoreStub(STORES[store_id]).claim()
+                    except StoreOperationUnavailable as exc:
+                        print(exc, file=sys.stderr)
+                continue
+            try:
+                offers = scan_epic(getter)
+            except Exception as exc:
+                print(f"Epic Games Store: scan failed: {exc}", file=sys.stderr)
+                status = 3
+                continue
+            if args.command == "claim":
+                pending = pending_offers(offers, load_records())
+                if not pending:
+                    print("Epic Games Store: nothing pending — all current offers already claimed.")
+                for offer in sorted(pending, key=lambda o: (o.ends_at, o.title)):
+                    print(
+                        f"Epic Games Store: {offer.title} — ends {offer.ends_at:%Y-%m-%d} (UTC) "
+                        f"— {offer.url} (id: {offer.offer_id})"
+                    )
+                if pending:
+                    print("Claim in your browser at the link, then record it: freegame-claims mark <id>")
+            else:
+                try:
+                    mark_claimed(None, offers, args.offer_id, outcome=args.outcome)
+                except KeyError:
+                    print(
+                        f"Epic Games Store: no current offer with id {args.offer_id}.",
+                        file=sys.stderr,
+                    )
+                    status = 2
+                    continue
+                print(f"Epic Games Store: recorded '{args.outcome}' for offer {args.offer_id}.")
+        return status
 
     return 3
