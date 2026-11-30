@@ -6,9 +6,25 @@ import json
 import os
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
-from fcntl import LOCK_EX, flock
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+
+try:  # POSIX file lock
+    from fcntl import LOCK_EX, flock
+
+    def _acquire_lock(handle) -> None:
+        flock(handle, LOCK_EX)
+
+except ImportError:  # Windows fallback
+    import msvcrt
+
+    def _acquire_lock(handle) -> None:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write("\0")
+            handle.flush()
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
 
 from .offers import Offer
 
@@ -74,8 +90,8 @@ def record_outcome(
     target.parent.mkdir(parents=True, exist_ok=True)
     # Keep the lock on a separate inode so it survives replacement of the JSON.
     lock_path = target.with_name(target.name + ".lock")
-    with lock_path.open("a") as lock:
-        flock(lock, LOCK_EX)
+    with lock_path.open("a+") as lock:
+        _acquire_lock(lock)
         records = [
             existing
             for existing in load_records(target)
